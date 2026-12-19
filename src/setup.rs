@@ -1791,7 +1791,7 @@ fn setup_install(game: &Game, installer: Installer, targets: &Targets) -> Result
     // The game then runs with the same GE: its prefix isn't switched between Protons.
     let (tool, tool_dir) = match &repack {
         Some(_) => {
-            let ge = match steam.newest_ge() {
+            let ge = match steam.ge_for(earlier.as_ref().map(|(prefix, ..)| prefix.as_path())) {
                 Some(ge) => ge,
                 None => {
                     let ge = proton::fetch_ge(&steam).map_err(|e| format!("{e} This repack's installer needs GE-Proton (its unpacker fails under Valve's Protons); ProtonUp-Qt (Flathub) can install it."))?;
@@ -2006,7 +2006,7 @@ fn setup_install(game: &Game, installer: Installer, targets: &Targets) -> Result
     let own = proton::ignored_dlls(&exe);
     let mut env = vec![("STEAM_COMPAT_DATA_PATH", prefix.display().to_string())];
     let umu = crate::umu::find(&prefix, &exe);
-    let fixes_tool = umu.as_ref().and_then(|u| protonfixes_tool(&steam, u, &mut done, &mut not_fixed));
+    let fixes_tool = umu.as_ref().and_then(|u| protonfixes_tool(&steam, u, Some(&prefix), &mut done, &mut not_fixed));
     if let (Some(umu), Some(_)) = (&umu, &fixes_tool) {
         env.extend(umu.env());
     }
@@ -2291,7 +2291,7 @@ fn setup_windows(game: &Game, report: &Report, exe: &crate::scan::Found, targets
         undo(game)?;
     }
     let advised = match hint.as_ref().map(|h| &h.advice) {
-        Some(Advice::Ge) => match steam.newest_ge() {
+        Some(Advice::Ge) => match steam.ge_for(appid.and_then(|id| steam.prefix(&game.root, id).parent().map(Path::to_path_buf)).as_deref()) {
             Some(tool) => Some(tool),
             None => match proton::fetch_ge(&steam) {
                 Ok(tool) => {
@@ -2360,10 +2360,11 @@ fn setup_windows(game: &Game, report: &Report, exe: &crate::scan::Found, targets
     }
     let program = game.full(exe);
     let umu = crate::umu::find(&game.root, &program);
-    let fixes_tool = umu.as_ref().and_then(|u| protonfixes_tool(&steam, u, &mut done, &mut not_fixed));
+    let prefix = data_home().join("gamefix/prefixes").join(slug(&game.name));
+    let fixes_tool = umu.as_ref().and_then(|u| protonfixes_tool(&steam, u, Some(&prefix), &mut done, &mut not_fixed));
     let proton = match &fixes_tool {
         Some(tool) => tool.clone(),
-        None => game_proton(&steam, Some(&data_home().join("gamefix/prefixes").join(slug(&game.name))), &mut done, &mut not_fixed)?,
+        None => game_proton(&steam, Some(&prefix), &mut done, &mut not_fixed)?,
     };
     // GOG's own way of starting it, when gamefix picked GOG's program.
     let gog = crate::gog::read(&game.root).filter(|g| g.program == program);
@@ -2960,22 +2961,21 @@ fn install_components(steam: &Steam, game: &Game, appid: u32, components: &[&str
     }
 }
 
-/// The Proton a game that isn't Steam's runs with: GE-Proton, the newest installed, else the
-/// latest downloaded (the user's choice). Valve's Protons can't play most game videos outside
-/// Steam: their GStreamer has no libav (Experimental 11.0's libgstlibav.so needs
+/// The Proton a game that isn't Steam's runs with: GE-Proton, the one that made its prefix
+/// (`Steam::ge_for`), else the newest installed, else the latest downloaded (the user's
+/// choice). Valve's Protons can't play most game videos outside Steam: their GStreamer has no libav (Experimental 11.0's libgstlibav.so needs
 /// libavcodec.so.58, which neither it nor steamrt4 has), so no H.264, MPEG-2 or WMV; Steam
 /// covers its own games by converting their videos on Valve's side. Corrupted Boundary (Unreal
 /// 4) sat on a black screen waiting on an MPEG-2 intro; GE ships FFmpeg. protonfixes only runs
-/// in GE too. A prefix Valve's Proton already made (its `version` file says "11.0-100", GE's
-/// "GE-Proton11-11") keeps Valve's: switching would upgrade it under the game.
+/// in GE too. A prefix Valve's Proton already made (`steam::made_by`) keeps Valve's: switching
+/// would upgrade it under the game.
 fn game_proton(steam: &Steam, prefix: Option<&Path>, done: &mut Vec<String>, not_fixed: &mut Vec<String>) -> Result<String, String> {
-    let made_by = prefix.and_then(|p| fs::read_to_string(p.join("version")).ok());
-    if made_by.is_some_and(|v| !v.trim().starts_with("GE-Proton")) {
+    if prefix.and_then(steam::made_by).is_some_and(|m| !m.starts_with("GE-Proton")) {
         if let Some(valve) = steam.proton() {
             return Ok(valve);
         }
     }
-    if let Some(ge) = steam.newest_ge() {
+    if let Some(ge) = steam.ge_for(prefix) {
         return Ok(ge);
     }
     match proton::fetch_ge(steam) {
@@ -3003,16 +3003,16 @@ fn game_proton(steam: &Steam, prefix: Option<&Path>, done: &mut Vec<String>, not
 /// installer or a disc), no GE installed, and no prefix Valve's Proton made already.
 pub fn missing_ge(game: &Game, report: &Report) -> bool {
     let with_proton = game.main().is_none() && (game.windows.is_some() || game.cd_installer.is_some() || !report.installers.is_empty() || report.problems.iter().any(|p| matches!(p, Problem::Disc { installer: Some(_), .. })));
-    let valve_prefix = fs::read_to_string(data_home().join("gamefix/prefixes").join(slug(&game.name)).join("version")).is_ok_and(|v| !v.trim().starts_with("GE-Proton"));
+    let valve_prefix = steam::made_by(&data_home().join("gamefix/prefixes").join(slug(&game.name))).is_some_and(|m| !m.starts_with("GE-Proton"));
     with_proton && !valve_prefix && steam::installed_app(&game.root).is_none() && Steam::find().unwrap_or_else(|| Steam::umu_only(&data_home())).newest_ge().is_none()
 }
 
-/// A Proton whose protonfixes has a fix for this game: the newest GE-Proton installed, else
-/// another installed one carrying it (UMU-Proton), else the latest GE-Proton, downloaded.
-/// Valve's Protons have no protonfixes.
-fn protonfixes_tool(steam: &Steam, umu: &crate::umu::Game, done: &mut Vec<String>, not_fixed: &mut Vec<String>) -> Option<String> {
+/// A Proton whose protonfixes has a fix for this game: the GE-Proton that made its prefix, else
+/// the newest installed, else another installed one carrying it (UMU-Proton), else the latest
+/// GE-Proton, downloaded. Valve's Protons have no protonfixes.
+fn protonfixes_tool(steam: &Steam, umu: &crate::umu::Game, prefix: Option<&Path>, done: &mut Vec<String>, not_fixed: &mut Vec<String>) -> Option<String> {
     let has_fix = |tool: &str| steam.tool_dir(tool).is_some_and(|dir| umu.fixed_by(&dir));
-    if let Some(tool) = steam.newest_ge().filter(|t| has_fix(t)).or_else(|| steam.tools().into_iter().rev().find(|t| has_fix(t))) {
+    if let Some(tool) = steam.ge_for(prefix).filter(|t| has_fix(t)).or_else(|| steam.newest_ge().filter(|t| has_fix(t))).or_else(|| steam.tools().into_iter().rev().find(|t| has_fix(t))) {
         return Some(tool);
     }
     match proton::fetch_ge(steam) {

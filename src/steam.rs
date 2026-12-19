@@ -157,6 +157,14 @@ impl Steam {
         self.tools().into_iter().filter(|t| t.starts_with("GE-Proton")).max_by_key(|t| version_key(t))
     }
 
+    /// The GE-Proton for a game whose Wine prefix may exist already: the one that made it while
+    /// that's installed, so a newer GE-Proton downloaded since doesn't change the prefix under a
+    /// working game; else the newest.
+    pub fn ge_for(&self, prefix: Option<&Path>) -> Option<String> {
+        let own = prefix.and_then(made_by).filter(|m| m.starts_with("GE-Proton")).and_then(|m| self.tools().into_iter().find(|t| t.starts_with("GE-Proton") && tool_version(t) == tool_version(&m)));
+        own.or_else(|| self.newest_ge())
+    }
+
     /// Asks Steam to quit properly (saving its settings) and waits up to a minute.
     pub fn shut_down(&self) -> bool {
         let _ = std::process::Command::new("steam").arg("-shutdown").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
@@ -177,6 +185,16 @@ impl Steam {
             })
         })
     }
+}
+
+/// The Proton that last ran in a Wine prefix, by its folder's name ("GE-Proton11-19-x86_64",
+/// "Proton - Experimental"): its own fonts folder is the second line of the `config_info` it
+/// writes there. Not by the prefix's `version` file, only used when that line isn't there:
+/// GE-Proton up to 11-11 wrote its own name in it, 11-19 writes Valve's "11.0-100".
+pub fn made_by(prefix: &Path) -> Option<String> {
+    let info = fs::read_to_string(prefix.join("config_info")).unwrap_or_default();
+    let folder = info.lines().nth(1).and_then(|fonts| ["/files/", "/dist/"].iter().find_map(|d| Some(Path::new(fonts.rsplit_once(d)?.0).file_name()?.to_string_lossy().into_owned())));
+    folder.or_else(|| Some(fs::read_to_string(prefix.join("version")).ok()?.trim().to_string()))
 }
 
 /// Steam's internal name for one of Valve's Protons: "7.0" is proton_7, "5.13" proton_513.
@@ -571,6 +589,36 @@ mod tests {
         let bytes = write(&doc);
         assert_eq!(parse(&bytes).unwrap(), doc);
         assert_eq!(write(&parse(&bytes).unwrap()), bytes);
+    }
+
+    #[test]
+    fn a_prefix_keeps_the_ge_proton_that_made_it() {
+        let root = std::env::temp_dir().join(format!("gamefix-ge-for-{}", std::process::id()));
+        for v in ["11-7", "11-11", "11-19"] {
+            let dir = root.join(format!("compatibilitytools.d/GE-Proton{v}-x86_64"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("compatibilitytool.vdf"), format!("\"compatibilitytools\"\n{{\n\"compat_tools\"\n{{\n\"GE-Proton{v}-x86_64\"\n{{\n\"install_path\" \".\"\n}}\n}}\n}}\n")).unwrap();
+        }
+        let steam = Steam { user: root.join("userdata/1"), root: root.clone() };
+        let prefix = root.join("prefix");
+        fs::create_dir_all(&prefix).unwrap();
+        let mut picks = vec![steam.ge_for(None), steam.ge_for(Some(&prefix))];
+        // Its own by the old label, one that's gone, Valve's.
+        for version in ["GE-Proton11-7\n", "GE-Proton11-3\n", "11.0-100\n"] {
+            fs::write(prefix.join("version"), version).unwrap();
+            picks.push(steam.ge_for(Some(&prefix)));
+        }
+        // 11-19 labels the prefix as Valve's does; the fonts folder tells them apart.
+        let mut makers = Vec::new();
+        for tool in ["compatibilitytools.d/GE-Proton11-11-x86_64", "steamapps/common/Proton - Experimental"] {
+            fs::write(prefix.join("config_info"), format!("11.0-100\n{}/files/share/fonts/\n", root.join(tool).display())).unwrap();
+            makers.extend(made_by(&prefix));
+            picks.push(steam.ge_for(Some(&prefix)));
+        }
+        let _ = fs::remove_dir_all(&root);
+        let picks: Vec<String> = picks.into_iter().flatten().map(|p| p.trim_start_matches("GE-Proton").trim_end_matches("-x86_64").to_string()).collect();
+        assert_eq!(picks, ["11-19", "11-19", "11-7", "11-19", "11-19", "11-11", "11-19"]);
+        assert_eq!(makers, ["GE-Proton11-11-x86_64", "Proton - Experimental"]);
     }
 
     /// A real file, if one is given: GAMEFIX_VDF=path cargo test

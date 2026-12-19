@@ -554,15 +554,30 @@ pub fn overrides(dlls: &[String]) -> String {
 
 const GE_RELEASES: &str = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest";
 
+/// The latest GE-Proton on GitHub: its folder's name (GE-Proton11-19-x86_64) and its download.
+fn latest_release() -> Result<(String, String), String> {
+    let failed = |what: &str| format!("Couldn't get GE-Proton: {what}.");
+    let release = Command::new("curl").args(["-sfL", "--max-time", "30", GE_RELEASES]).output().map_err(|e| failed(&e.to_string()))?;
+    let url = tarball_url(&String::from_utf8_lossy(&release.stdout)).ok_or_else(|| failed("its release page didn't list a download (no network?)"))?;
+    let name = url.rsplit('/').next().unwrap_or_default().trim_end_matches(".tar.gz").to_string();
+    Ok((name, url))
+}
+
+/// The latest GE-Proton's name when it's newer than the newest one installed (`fetch_ge` gets
+/// it). None when that's the latest, or when none is installed: setting a game up fetches it.
+pub fn newer_ge(steam: &Steam) -> Result<Option<String>, String> {
+    let Some(have) = steam.newest_ge() else { return Ok(None) };
+    let (latest, _) = latest_release()?;
+    Ok((steam::tool_version(&latest) > steam::tool_version(&have)).then_some(latest))
+}
+
 /// Downloads the latest GE-Proton (about 560 MB) from its GitHub releases into Steam's
 /// compatibilitytools.d, checking its SHA-512, and returns its internal name. Unpacked next to
 /// it first and then moved, so Steam never sees half a tool.
 pub fn fetch_ge(steam: &Steam) -> Result<String, String> {
     let failed = |what: &str| format!("Couldn't get GE-Proton: {what}.");
-    let release = Command::new("curl").args(["-sfL", "--max-time", "30", GE_RELEASES]).output().map_err(|e| failed(&e.to_string()))?;
-    let url = tarball_url(&String::from_utf8_lossy(&release.stdout)).ok_or_else(|| failed("its release page didn't list a download (no network?)"))?;
-    let file_name = url.rsplit('/').next().unwrap_or_default().to_string();
-    let top = file_name.trim_end_matches(".tar.gz").to_string();
+    let (top, url) = latest_release()?;
+    let file_name = format!("{top}.tar.gz");
     let tools = steam.root.join("compatibilitytools.d");
     if let Some(name) = steam::custom_tool(&tools.join(&top)) {
         return Ok(name);
