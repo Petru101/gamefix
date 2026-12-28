@@ -218,7 +218,15 @@ pub fn gilrs_crash(program: &Path) -> Option<String> {
 /// it's a replacement (Empire Earth's GOG release: a ddraw.dll drawing its DirectDraw/Direct3D 7
 /// through Direct3D 9; with Wine's own the picture flickers whenever the mouse moves). Copies
 /// from Microsoft (redistributable leftovers) are left to Wine's own. Names without ".dll".
+/// For Unreal's launcher they're looked for beside the program it starts: that's where Windows
+/// loads the game's from, and where mod loaders go (winmm.dll, dinput8.dll in
+/// `<Game>/Binaries/Win64`). Not when the launcher's game has anti-cheat: no override there.
 pub fn ignored_dlls(program: &Path) -> Vec<String> {
+    let started = crate::binary::unreal_bootstrap(program).map(|(target, _)| target);
+    if started.is_some() && !anticheat(program.parent().unwrap_or(Path::new("."))).is_empty() {
+        return Vec::new();
+    }
+    let program = started.as_deref().unwrap_or(program);
     let builtins = wine_builtins();
     let built_in = |name: &str| match &builtins {
         Some(list) => list.binary_search(&format!("{name}.dll")).is_ok(),
@@ -236,6 +244,32 @@ pub fn ignored_dlls(program: &Path) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// Whether a Windows game is its Microsoft Store (Xbox app) version, which needs Microsoft's
+/// Gaming Services: the Store's build looks for their xgameruntime.dll in Windows as it starts,
+/// and Proton has none (Hela: "GDKRuntimeInitialize.cpp ... Game Runtime is not installed" in its
+/// first second). Known by the Store's package files, both of them, in a folder up to three above
+/// the program (Steam builds of Xbox games can carry MicrosoftGame.config alone), or Unreal's
+/// folder for that version, Binaries/WinGDK. Not once Proton brings an xgameruntime.dll.
+pub fn store_version(program: &Path) -> bool {
+    if crate::steam::installed_app(program).is_some() {
+        return false;
+    }
+    let started = crate::binary::unreal_bootstrap(program).map(|(target, _)| target);
+    store_files(started.as_deref().unwrap_or(program)) && !wine_builtins().is_some_and(|list| list.binary_search(&"xgameruntime.dll".to_string()).is_ok())
+}
+
+fn store_files(program: &Path) -> bool {
+    let Some(dir) = program.parent() else { return false };
+    let named = |d: Option<&Path>, name: &str| d.and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case(name));
+    if named(Some(dir), "WinGDK") && named(dir.parent(), "Binaries") {
+        return true;
+    }
+    dir.ancestors().take(4).any(|d| {
+        let names: Vec<String> = fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+        ["microsoftgame.config", "appxmanifest.xml"].iter().all(|f| names.iter().any(|n| n == f))
+    })
 }
 
 /// What provides a Windows part a game needs and Proton's Wine lacks.
@@ -793,6 +827,51 @@ fn tarball_url(release: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mod loader's DLL beside the program Unreal's launcher starts, not beside the launcher.
+    #[test]
+    fn unreal_games_own_dlls() {
+        let dir = std::env::temp_dir().join(format!("gamefix-uedll-{}", std::process::id()));
+        let bin = dir.join("Game/Binaries/Win64");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("Game-Win64-Shipping.exe"), b"MZ").unwrap();
+        fs::write(bin.join("dinput8.dll"), b"MZ").unwrap();
+        fs::write(bin.join("tbb12.dll"), b"MZ").unwrap();
+        // Beside the launcher: the game never loads it.
+        fs::write(dir.join("winmm.dll"), b"MZ").unwrap();
+        let launcher = dir.join("Game.exe");
+        crate::binary::write_unreal_launcher(&launcher, "Game\\Binaries\\Win64\\Game-Win64-Shipping.exe", "Game");
+        let found = ignored_dlls(&launcher);
+        let direct = ignored_dlls(&bin.join("Game-Win64-Shipping.exe"));
+        fs::create_dir_all(bin.join("EasyAntiCheat")).unwrap();
+        let guarded = ignored_dlls(&launcher);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, ["dinput8"]);
+        assert_eq!(direct, ["dinput8"]);
+        assert!(guarded.is_empty());
+    }
+
+    #[test]
+    fn microsoft_store_versions() {
+        let dir = std::env::temp_dir().join(format!("gamefix-store-{}", std::process::id()));
+        let game = |name: &str, files: &[&str]| {
+            for f in files {
+                let p = dir.join(name).join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, b"x").unwrap();
+            }
+            store_files(&dir.join(name).join(files[0]))
+        };
+        let found = [
+            game("unreal", &["Hela/Binaries/WinGDK/Hela-WinGDK-Shipping.exe"]),
+            game("package", &["bin/game.exe", "MicrosoftGame.Config", "AppxManifest.xml"]),
+            // A Steam build of an Xbox game, and an ordinary Unreal one.
+            game("config", &["game.exe", "MicrosoftGame.config"]),
+            game("plain", &["Game/Binaries/Win64/Game-Win64-Shipping.exe"]),
+        ];
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true, true, false, false]);
+    }
 
     #[test]
     fn winetricks_list() {

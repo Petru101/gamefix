@@ -48,6 +48,8 @@ fn font_folder(fonts: &Path) -> String {
     format!(" set -- \"$@\" --tmpfs /usr/share/fonts; for f in /usr/share/fonts/*; do set -- \"$@\" --ro-bind \"$f\" \"$f\"; done; set -- \"$@\" --ro-bind {} /usr/share/fonts/gamefix-arial;", sh_word(&fonts.display().to_string()))
 }
 
+const STORE_VERSION: &str = "It's the Microsoft Store (Xbox app) version, which needs Microsoft's Gaming Services. Proton doesn't have them, so it usually stops as it starts. The game's version from another store (Steam, GOG, Epic) doesn't need them.";
+
 const STEAM_OPEN: &str = "Steam is open. Close it first (Steam → Exit): it rewrites its game list when it quits, which would undo the change.";
 
 /// The game's own folder in ~/.local/share/gamefix/libs, made and recorded the first time
@@ -1019,7 +1021,7 @@ pub fn setup(game: &Game, report: &Report, targets: &Targets) -> Result<Outcome,
             Problem::Alsa32(None) => not_fixed.push("Its 32-bit ALSA sound: needs Steam's runtime (install Steam), which has a plugin that works.".into()),
             Problem::KickFiles(files) => not_fixed.push(format!("Its missing Mono files ({}): only the developer can add them; the .exe with Proton works.", files.join(", "))),
             Problem::FnaLibs(libs) => not_fixed.push(format!("Its missing native libraries ({}): get FNA's fnalibs, or use the Windows download with Proton.", libs.join(", "))),
-            Problem::NoLinuxBuild | Problem::UnityDataMissing(_) | Problem::LinuxInstaller(_) | Problem::UdkInstaller(_) | Problem::Unfinished(_) | Problem::OwnWindowsDlls(_) | Problem::GamepadCrash(_) | Problem::UmuBlocked | Problem::MissingWindowsParts(_) | Problem::Source(..) | Problem::Web(_) | Problem::UnityWeb(_) | Problem::Damaged(_) | Problem::Package(..) | Problem::Flash { .. } | Problem::Tic { .. } | Problem::Rom { .. } | Problem::ScummVm { .. } | Problem::Mono { .. } | Problem::Dotnet { .. } | Problem::RpgMaker { .. } | Problem::RpgMakerPacked { .. } | Problem::RgssRtp(_) | Problem::Dos { .. } | Problem::Disc { .. } | Problem::CdFiles { .. } | Problem::Protected { .. } | Problem::Archive(_) | Problem::WrongMachine(_) | Problem::Love { .. } | Problem::Python { .. } | Problem::Java { .. } => {}
+            Problem::NoLinuxBuild | Problem::UnityDataMissing(_) | Problem::LinuxInstaller(_) | Problem::UdkInstaller(_) | Problem::Unfinished(_) | Problem::OwnWindowsDlls(_) | Problem::StoreVersion | Problem::GamepadCrash(_) | Problem::UmuBlocked | Problem::MissingWindowsParts(_) | Problem::Source(..) | Problem::Web(_) | Problem::UnityWeb(_) | Problem::Damaged(_) | Problem::Package(..) | Problem::Flash { .. } | Problem::Tic { .. } | Problem::Rom { .. } | Problem::ScummVm { .. } | Problem::Mono { .. } | Problem::Dotnet { .. } | Problem::RpgMaker { .. } | Problem::RpgMakerPacked { .. } | Problem::RgssRtp(_) | Problem::Dos { .. } | Problem::Disc { .. } | Problem::CdFiles { .. } | Problem::Protected { .. } | Problem::Archive(_) | Problem::WrongMachine(_) | Problem::Love { .. } | Problem::Python { .. } | Problem::Java { .. } => {}
         }
     }
     if !preload.is_empty() {
@@ -2003,6 +2005,9 @@ fn setup_install(game: &Game, installer: Installer, targets: &Targets) -> Result
             not_fixed.push(format!("The installed program is protected by {what}, which Wine/Proton can't run: it won't start from Steam as it is."));
         }
     }
+    if proton::store_version(&exe) {
+        not_fixed.push(STORE_VERSION.into());
+    }
     let own = proton::ignored_dlls(&exe);
     let mut env = vec![("STEAM_COMPAT_DATA_PATH", prefix.display().to_string())];
     let umu = crate::umu::find(&prefix, &exe);
@@ -2283,6 +2288,9 @@ fn setup_windows(game: &Game, report: &Report, exe: &crate::scan::Found, targets
     if let Some((what, _)) = anticheat.iter().find(|(_, works)| !works) {
         not_fixed.push(format!("It uses {what}, an anti-cheat that doesn't run under Proton. Nothing on this side gets past that, so nothing was changed."));
         return Ok(Outcome { done, not_fixed });
+    }
+    if report.problems.iter().any(|p| matches!(p, Problem::StoreVersion)) {
+        not_fixed.push(STORE_VERSION.into());
     }
     for (what, _) in &anticheat {
         not_fixed.push(format!("It uses {what}: that runs under Proton only if the game's developer turned it on. If it won't start or can't go online, nothing on this side can change that."));
@@ -3476,6 +3484,13 @@ mod tests {
     fn hide_helpers_runs_the_command() {
         use std::os::unix::process::CommandExt;
         let mut helper = std::process::Command::new("sleep").arg0("/proc/self/exe").arg("5").spawn().unwrap();
+        // The helper's command line can still be empty for a moment after spawn returns.
+        let cmdline = format!("/proc/{}/cmdline", helper.id());
+        let started = std::time::Instant::now();
+        while !fs::read(&cmdline).is_ok_and(|c| c.starts_with(b"/proc/self/exe\0")) {
+            assert!(started.elapsed().as_secs() < 4, "the helper never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let hh = hide_helpers(Path::new(BWRAP), "");
         let out = std::process::Command::new("sh").arg("-c").arg(format!("{hh} printf '%s ' \"$@\"")).output().unwrap();
         helper.kill().ok();

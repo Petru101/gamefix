@@ -1261,57 +1261,62 @@ fn pe(f: &mut File, h: &[u8]) -> Option<Pe> {
     Some(Pe { bits, installer, dotnet, protection })
 }
 
+/// Writes a launcher made like Unreal's: a PE whose resources hold the program (RCDATA 201) and
+/// its arguments (202), with padding between them as Battlements' has.
+#[cfg(test)]
+pub(crate) fn write_unreal_launcher(launcher: &Path, program: &str, args: &str) {
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect() };
+    let strings = [utf16(program), utf16(args)];
+    // The resource section at 0x1000 (file offset 0x200): type dir, id dir, two language
+    // dirs, two data entries, then the strings, the first padded with "PA".
+    let mut rsrc = vec![0u8; 0x90];
+    let dir_at = |r: &mut Vec<u8>, at: usize, entries: &[(u32, u32)]| {
+        r[at + 14..at + 16].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (k, (id, off)) in entries.iter().enumerate() {
+            r[at + 16 + k * 8..at + 20 + k * 8].copy_from_slice(&id.to_le_bytes());
+            r[at + 20 + k * 8..at + 24 + k * 8].copy_from_slice(&off.to_le_bytes());
+        }
+    };
+    dir_at(&mut rsrc, 0x00, &[(10, 0x8000_0018)]);
+    dir_at(&mut rsrc, 0x18, &[(201, 0x8000_0038), (202, 0x8000_0050)]);
+    dir_at(&mut rsrc, 0x38, &[(1033, 0x68)]);
+    dir_at(&mut rsrc, 0x50, &[(1033, 0x78)]);
+    let first = 0x90;
+    let second = first + strings[0].len() + 2;
+    for (at, rva, len) in [(0x68, 0x1000 + first, strings[0].len()), (0x78, 0x1000 + second, strings[1].len())] {
+        rsrc[at..at + 4].copy_from_slice(&(rva as u32).to_le_bytes());
+        rsrc[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    rsrc.extend(&strings[0]);
+    rsrc.extend(b"PA");
+    rsrc.extend(&strings[1]);
+    let mut exe = vec![0u8; 0x200];
+    exe[..2].copy_from_slice(b"MZ");
+    exe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    exe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    exe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+    exe[0x54..0x56].copy_from_slice(&0xe0u16.to_le_bytes());
+    exe[0x58..0x5a].copy_from_slice(&0x10bu16.to_le_bytes());
+    exe[0x58 + 96 + 16..0x58 + 96 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    let section = 0x58 + 0xe0;
+    exe[section + 8..section + 12].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+    exe[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    exe[section + 16..section + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+    exe[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+    exe.extend(&rsrc);
+    exe.extend(b"BootstrapPackagedGame-Win32-Shipping.pdb");
+    std::fs::write(launcher, &exe).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
-    /// A launcher made like Unreal's: a PE whose resources hold the program (RCDATA 201) and its
-    /// arguments (202), with padding between them as Battlements' has.
     #[test]
     fn reads_unreal_launchers() {
         let dir = std::env::temp_dir().join(format!("gamefix-ue-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Engine/Binaries/Win32")).unwrap();
         std::fs::write(dir.join("Engine/Binaries/Win32/UE4Game-Win32-Shipping.exe"), b"MZ").unwrap();
-        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect() };
-        let strings = [utf16("Engine/Binaries/Win32/UE4Game-Win32-Shipping.exe"), utf16("..\\..\\..\\Game\\Game.uproject")];
-        // The resource section at 0x1000 (file offset 0x200): type dir, id dir, two language
-        // dirs, two data entries, then the strings, the first padded with "PA".
-        let mut rsrc = vec![0u8; 0x90];
-        let dir_at = |r: &mut Vec<u8>, at: usize, entries: &[(u32, u32)]| {
-            r[at + 14..at + 16].copy_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (k, (id, off)) in entries.iter().enumerate() {
-                r[at + 16 + k * 8..at + 20 + k * 8].copy_from_slice(&id.to_le_bytes());
-                r[at + 20 + k * 8..at + 24 + k * 8].copy_from_slice(&off.to_le_bytes());
-            }
-        };
-        dir_at(&mut rsrc, 0x00, &[(10, 0x8000_0018)]);
-        dir_at(&mut rsrc, 0x18, &[(201, 0x8000_0038), (202, 0x8000_0050)]);
-        dir_at(&mut rsrc, 0x38, &[(1033, 0x68)]);
-        dir_at(&mut rsrc, 0x50, &[(1033, 0x78)]);
-        let first = 0x90;
-        let second = first + strings[0].len() + 2;
-        for (at, rva, len) in [(0x68, 0x1000 + first, strings[0].len()), (0x78, 0x1000 + second, strings[1].len())] {
-            rsrc[at..at + 4].copy_from_slice(&(rva as u32).to_le_bytes());
-            rsrc[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
-        }
-        rsrc.extend(&strings[0]);
-        rsrc.extend(b"PA");
-        rsrc.extend(&strings[1]);
-        let mut exe = vec![0u8; 0x200];
-        exe[..2].copy_from_slice(b"MZ");
-        exe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-        exe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        exe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
-        exe[0x54..0x56].copy_from_slice(&0xe0u16.to_le_bytes());
-        exe[0x58..0x5a].copy_from_slice(&0x10bu16.to_le_bytes());
-        exe[0x58 + 96 + 16..0x58 + 96 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
-        let section = 0x58 + 0xe0;
-        exe[section + 8..section + 12].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
-        exe[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
-        exe[section + 16..section + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
-        exe[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
-        exe.extend(&rsrc);
-        exe.extend(b"BootstrapPackagedGame-Win32-Shipping.pdb");
         let launcher = dir.join("Game.exe");
-        std::fs::write(&launcher, &exe).unwrap();
+        super::write_unreal_launcher(&launcher, "Engine/Binaries/Win32/UE4Game-Win32-Shipping.exe", "..\\..\\..\\Game\\Game.uproject");
         let found = super::unreal_bootstrap(&launcher);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, Some((dir.join("Engine/Binaries/Win32/UE4Game-Win32-Shipping.exe"), "..\\..\\..\\Game\\Game.uproject".to_string())));

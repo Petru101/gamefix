@@ -17,6 +17,9 @@ pub enum Problem {
     /// Windows parts the game's program needs that neither the game brings nor Proton's Wine
     /// has (MFC, the Visual Basic runtime, XNA, ...), and what provides each.
     MissingWindowsParts(Vec<(String, crate::proton::Provider)>),
+    /// The Microsoft Store (Xbox app) version, which needs Microsoft's Gaming Services:
+    /// `proton::store_version`.
+    StoreVersion,
     /// AppArmor stops Proton's sandbox for umu-run here (Ubuntu 23.10+ without a rule for it):
     /// a Windows game's app-menu entry can't start until `gamefix allow-sandbox`.
     UmuBlocked,
@@ -276,6 +279,7 @@ impl Problem {
                 | Problem::Package(..)
                 | Problem::WrongMachine(_)
                 | Problem::Protected { .. }
+                | Problem::StoreVersion
                 | Problem::Archive(_)
                 | Problem::KickFiles(_)
                 | Problem::FnaLibs(_)
@@ -778,6 +782,9 @@ fn check_files(game: &Game, system: &System) -> Report {
             return report;
         }
         if let Some(i) = game.windows {
+            if crate::proton::store_version(&game.full(&game.files[i])) {
+                problems.push(Problem::StoreVersion);
+            }
             let dlls = crate::proton::ignored_dlls(&game.full(&game.files[i]));
             if !dlls.is_empty() {
                 problems.push(Problem::OwnWindowsDlls(dlls));
@@ -1958,6 +1965,13 @@ impl Report {
                     let _ = writeln!(out, "  copes with that).");
                     let _ = writeln!(out, "    Fix (at launch): WINEDLLOVERRIDES={}: the game then sees no", crate::proton::NO_GAMEPAD);
                     let _ = writeln!(out, "    controller, keyboard and mouse work; gamefix setup adds it.");
+                }
+                Problem::StoreVersion => {
+                    let _ = writeln!(out, "✗ This is the game's Microsoft Store (Xbox app) version. It needs Microsoft's Gaming");
+                    let _ = writeln!(out, "  Services (xgameruntime.dll), a part of Windows that Proton doesn't have, so it usually");
+                    let _ = writeln!(out, "  stops as it starts (\"Game Runtime is not installed\"). Installing the VC++ or DirectX");
+                    let _ = writeln!(out, "  packages that come with it doesn't change that.");
+                    let _ = writeln!(out, "  The game's version from another store (Steam, GOG, Epic) doesn't need them.");
                 }
                 Problem::OwnWindowsDlls(dlls) => {
                     let files: Vec<String> = dlls.iter().map(|d| format!("{d}.dll")).collect();

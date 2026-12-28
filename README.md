@@ -88,8 +88,9 @@ can't be undone. The one thing it will change for such a game's Windows build is
 uses, when you ask (`gamefix proton`). It also leaves alone Linux games Steam runs in its own container, which don't use your system's libraries.
 
 When something can't be fixed, gamefix says so and why. Examples: anti-cheat that doesn't run
-under Proton, a download that's missing files, a web game, source code that has to be built
-first, an Android app, a program for another processor.
+under Proton, a game's Microsoft Store version (it needs a part of Windows Proton doesn't have), a
+download that's missing files, a web game, source code that has to be built first, an Android app,
+a program for another processor.
 
 ## How to use it
 
